@@ -207,7 +207,8 @@ const FlightDraw = (() => {
   }
 
   // The destination runway, drawn once the final approach begins: a long strip on the centreline
-  // with a dashed centreline and threshold bars, all through the same projection.
+  // with a dashed centreline and threshold bars, approach lights, live PAPI glide-slope lights
+  // and a windsock, all through the same projection.
   function drawRunway(ctx, cam, runwayZ) {
     const z0 = runwayZ - cam.dist;
     const z1 = z0 + 1150;
@@ -257,6 +258,58 @@ const FlightDraw = (() => {
       ctx.beginPath();
       ctx.arc(l.x, l.y, Math.max(1.4, 3.4 * l.s), 0, Math.PI * 2);
       ctx.arc(r.x, r.y, Math.max(1.4, 3.4 * r.s), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // PAPI glide-slope lights: four units in a row left of the threshold. How many burn white
+    // follows the aircraft's height against a 3-degree path to the threshold - two white and
+    // two red is on glide, more white is high, more red is low (and low is the dangerous one).
+    if (z0 < 1500) {
+      const ideal = Math.max(0, z0) * 0.0524; // tan(3 degrees), in metres of altitude
+      const dev = cam.alt - ideal;
+      const whites = dev > 6 ? 4 : dev > 2 ? 3 : dev > -2 ? 2 : dev > -6 ? 1 : 0;
+      for (let i = 0; i < 4; i++) {
+        const p = project(cam, -33 - i * 7.5, 1.2, za + 12);
+        const r = Math.max(2.2, 5 * p.s);
+        ctx.fillStyle = i < whites ? 'rgba(255,255,255,0.28)' : 'rgba(255,59,48,0.28)';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 2.1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = i < whites ? '#ffffff' : '#ff3b30';
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    // A windsock by the threshold, flying in the day's crosswind (its tilt follows cam.windKt,
+    // which the flight model keeps current): the pilot's last visual check before touchdown.
+    if (z0 < 1200) {
+      const base = project(cam, 34, 0, za + 26);
+      const top = project(cam, 34, 7, za + 26);
+      const h = Math.max(3, base.y - top.y);
+      ctx.strokeStyle = '#e8e8ec';
+      ctx.lineWidth = Math.max(1, 1.6 * base.s);
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y);
+      ctx.lineTo(top.x, top.y);
+      ctx.stroke();
+      const w = cam.windKt || 0;
+      const dir = w >= 0 ? 1 : -1;
+      const len = h * (0.7 + Math.min(0.5, Math.abs(w) * 0.035));
+      const droop = Math.max(0, 10 - Math.abs(w)) * 0.09 * h * 0.14;
+      ctx.fillStyle = '#ff8c2e';
+      ctx.beginPath();
+      ctx.moveTo(top.x, top.y);
+      ctx.lineTo(top.x + dir * len, top.y + droop);
+      ctx.lineTo(top.x, top.y + h * 0.22);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.moveTo(top.x + dir * len * 0.45, top.y + droop * 0.45);
+      ctx.lineTo(top.x + dir * len * 0.68, top.y + droop * 0.68);
+      ctx.lineTo(top.x + dir * len * 0.68, top.y + droop * 0.68 + h * 0.13);
+      ctx.lineTo(top.x + dir * len * 0.45, top.y + droop * 0.45 + h * 0.2);
+      ctx.closePath();
       ctx.fill();
     }
   }

@@ -1,7 +1,9 @@
 // Ringway Air - The Valley Run: a chase-view flight game. Thread ten glowing rings strung down a
-// patchwork valley, mind your fuel and your speed, then put the aircraft on the runway at the
-// end of the valley - low, slow and centred. Too fast, too high or off the side and the landing
-// is a crash or a go-around. All state lives here; drawing lives in draw.js, sound in audio.js.
+// patchwork valley, mind your fuel, your speed and the veering crosswind, then put the aircraft
+// on the runway at the end of the valley - low, slow and centred, riding the PAPI lights down a
+// 3-degree glide. Too fast, too high or off the side and the landing is a crash or a go-around.
+// The rings shrink and wander further as the valley goes on, clean flying pays a precision bonus,
+// and the touchdown is graded. All state lives here; drawing lives in draw.js, sound in audio.js.
 'use strict';
 
 const canvas = document.getElementById('game');
@@ -67,6 +69,16 @@ const S = {
   endDetail: '',
   time: 0,
   stallWarnT: 0,
+  // wind and feedback
+  windBase: 0, // kt, signed: positive pushes the aircraft to the right
+  windPhase: 0,
+  windKt: 0, // the wind acting right now, gusts included
+  shake: 0, // seconds of camera buffet left
+  // score breakdown, shown on the end screen
+  ringScore: 0,
+  landGrade: '',
+  landBonus: 0,
+  fuelBonus: 0,
   scenery: [],
   clouds: [],
   camAlt: 129,
@@ -80,13 +92,21 @@ function buildWorld(seed) {
   for (let i = 0; i < COURSE.rings; i++) {
     S.rings.push({
       z: COURSE.firstRingZ + i * COURSE.ringGap,
-      x: Math.round((rng() * 2 - 1) * 135),
+      // The course tightens as it goes: later rings sit further off the centreline and shrink
+      // from 18 m to 13 m across, so the last three are a genuinely harder thread than the first.
+      x: Math.round((rng() * 2 - 1) * (118 + i * 5)),
       alt: Math.round(55 + rng() * 190),
-      r: 17,
+      r: Math.round(18 - i * 0.55),
       done: false,
       result: null,
     });
   }
+  // The day's wind, seeded with the course: a crosswind that veers along the valley, with gusts
+  // laid over it in step(). Never a flat-calm day - there is always something to correct for.
+  S.windBase = Math.round((rng() * 2 - 1) * 9);
+  if (Math.abs(S.windBase) < 3) S.windBase = S.windBase < 0 ? -5 : 5;
+  S.windPhase = rng() * Math.PI * 2;
+  S.windKt = S.windBase;
   S.scenery = [];
   for (let z = 140; z < COURSE.runwayZ + COURSE.runwayLen + 500; z += 60) {
     const roll = rng();
@@ -128,6 +148,11 @@ function reset() {
   S.finalCalled = false;
   S.endKind = null;
   S.time = 0;
+  S.shake = 0;
+  S.ringScore = 0;
+  S.landGrade = '';
+  S.landBonus = 0;
+  S.fuelBonus = 0;
   S.camAlt = S.altM + 9;
 }
 
@@ -135,12 +160,19 @@ function popup(text, color) {
   S.popups.push({ text, color, t: 0, y: 150 });
 }
 
+// The wind as the pilot reads it: an arrow for the way it is pushing, then its strength.
+function windText() {
+  const w = S.windKt;
+  if (Math.abs(w) < 1.5) return 'calm';
+  return (w > 0 ? '→ ' : '← ') + Math.abs(Math.round(w)) + ' kt';
+}
+
 function endFlight(kind, title, detail) {
   S.mode = 'over';
   S.endKind = kind;
   S.endTitle = title;
   S.endDetail = detail;
-  if (kind === 'landed') FlightAudio.fanfare();
+  if (kind === 'landed') { FlightAudio.touchdown(); FlightAudio.fanfare(); }
   if (kind === 'crashed') FlightAudio.crash();
   FlightAudio.setEngine(0, 0, false);
   announce(title + '. ' + detail + ' Final score ' + S.score + '.');
@@ -151,6 +183,7 @@ function step(dt) {
   for (const p of S.popups) { p.t += dt; p.y -= 22 * dt; }
   S.popups = S.popups.filter((p) => p.t < 1.15);
   if (S.bannerT > 0) S.bannerT -= dt;
+  if (S.shake > 0) S.shake = Math.max(0, S.shake - dt);
   if (S.mode !== 'flying') return;
   S.time += dt;
 
@@ -177,6 +210,7 @@ function step(dt) {
   S.speedKts += (targetSpeed - S.speedKts) * Math.min(1, dt * 0.5);
   const stalling = S.speedKts < 54 && S.altM > 4;
   if (stalling) {
+    S.shake = Math.max(S.shake, 0.12); // buffet: the airframe shudders as the wing lets go
     S.stallWarnT += dt;
     if (S.stallWarnT > 0.28) { S.stallWarnT = 0; FlightAudio.stall(); }
     S.pitchDeg = Math.max(S.pitchDeg - 26 * dt, -16);
@@ -185,9 +219,17 @@ function step(dt) {
   S.altM += (S.vsFpm / 60) * dt * 0.5144 * 3.28 / 3.28; // fpm to metres per second, kept simple
   S.altM = Math.min(S.altM, 420);
   S.headingDeg += S.bank * 24 * dt * (86 / Math.max(55, S.speedKts));
-  const speedMs = S.speedKts * 0.5144 * 1.55; // game pace: the valley is flown a little faster than life
+  // Wind: the seeded crosswind veers with distance and breathes with gusts. It shoves the
+  // aircraft sideways - the pilot holds it off with bank - and its headwind part steals a
+  // little ground speed, so a strong day is slower over the ground as well as harder to fly.
+  const veer = 0.62 + 0.38 * Math.sin(S.dist * 0.0011 + S.windPhase);
+  const gust = 3.2 * Math.sin(S.time * 0.9 + S.windPhase * 2) + 1.8 * Math.sin(S.time * 2.27 + 1.3);
+  S.windKt = S.windBase * veer + gust;
+  if (Math.abs(S.windKt) > 11) S.shake = Math.max(S.shake, 0.06); // gust buffet
+  const headKt = Math.max(-4, Math.min(7, S.windBase * 0.45));
+  const speedMs = S.speedKts * 0.5144 * 1.55 * (1 - headKt * 0.006); // game pace: flown a little faster than life
   S.dist += speedMs * dt;
-  S.x += (Math.sin(S.headingDeg * Math.PI / 180) * speedMs * 0.72 + S.bank * 26) * dt;
+  S.x += (Math.sin(S.headingDeg * Math.PI / 180) * speedMs * 0.72 + S.bank * 26 + S.windKt * 0.5144 * 0.85) * dt;
   S.x = Math.max(-640, Math.min(640, S.x));
   S.camAlt += ((S.altM + 9) - S.camAlt) * Math.min(1, dt * 6);
   S.horizon = 226 - S.pitchDeg * 1.15 + Math.max(0, (60 - S.altM)) * 0.35;
@@ -211,15 +253,24 @@ function step(dt) {
       S.hit++;
       S.streak++;
       S.bestStreak = Math.max(S.bestStreak, S.streak);
-      const pts = 150 + (S.streak - 1) * 25;
+      // Precision pays: the closer to the ring's centre, the bigger the bonus on top of the
+      // streak value, and every third clean ring in a row pays a streak bonus on top of that.
+      const precision = Math.round((1 - off / (ring.r * 0.68)) * 60);
+      let pts = 150 + (S.streak - 1) * 25 + precision;
+      let note = 'RING +' + pts + (precision >= 40 ? '  DEAD CENTRE' : '');
+      if (S.streak % 3 === 0) { pts += 100; note += '  ×' + S.streak + ' STREAK +100'; }
+      else if (S.streak > 1) note += '  ×' + S.streak + ' streak';
       S.score += pts;
-      popup('RING +' + pts + (S.streak > 1 ? '  ×' + S.streak + ' streak' : ''), '#7be382');
+      S.ringScore += pts;
+      popup(note, '#7be382');
       FlightAudio.ring();
     } else if (off <= ring.r) {
       ring.result = 'clip';
       S.clipped++;
       S.streak = 0;
       S.score += 50;
+      S.ringScore += 50;
+      S.shake = 0.3; // a wingtip through the ring's edge rattles the airframe
       popup('CLIPPED +50', '#ffd977');
       FlightAudio.clip();
     } else {
@@ -236,7 +287,7 @@ function step(dt) {
   // --- final approach and the runway ---
   if (!S.finalCalled && S.dist > COURSE.runwayZ - 780) {
     S.finalCalled = true;
-    S.banner = 'FINAL — runway ahead: be under 90 ft, under 78 kt, on the centreline';
+    S.banner = 'FINAL — runway ahead · wind ' + windText() + ' · under 90 ft, under 80 kt, on the centreline';
     S.bannerT = 4.2;
   }
   const overRunway = S.dist > COURSE.runwayZ && S.dist < COURSE.runwayZ + COURSE.runwayLen;
@@ -244,9 +295,16 @@ function step(dt) {
     if (overRunway && Math.abs(S.x) <= 23) {
       if (S.speedKts <= 80 && S.vsFpm >= -640) {
         const soft = Math.max(0, 1 - Math.abs(S.vsFpm) / 640);
-        const bonus = Math.round(220 + soft * 280 - Math.abs(S.x) * 3 + S.fuel * 120);
-        S.score += bonus;
-        endFlight('landed', 'TOUCHDOWN!', 'On the runway at ' + Math.round(S.speedKts) + ' kt, ' + Math.round(Math.abs(S.vsFpm)) + ' fpm down. Landing bonus +' + bonus + '.');
+        S.landBonus = Math.round(220 + soft * 280 - Math.abs(S.x) * 3);
+        S.fuelBonus = Math.round(S.fuel * 120);
+        S.score += S.landBonus + S.fuelBonus;
+        // The touchdown is graded like a checkride: sink rate and centreline together.
+        const vsAbs = Math.abs(S.vsFpm);
+        S.landGrade = vsAbs <= 180 && Math.abs(S.x) <= 8 ? 'GREASED IT'
+          : vsAbs <= 320 && Math.abs(S.x) <= 14 ? 'SMOOTH'
+          : vsAbs <= 500 ? 'FIRM' : 'HARD — GEAR BENT';
+        S.shake = 0.25; // the arrival thump
+        endFlight('landed', 'TOUCHDOWN!', 'On the runway at ' + Math.round(S.speedKts) + ' kt, ' + Math.round(vsAbs) + ' fpm down. Landing bonus +' + (S.landBonus + S.fuelBonus) + '.');
       } else {
         endFlight('crashed', 'HARD ARRIVAL', S.speedKts > 80 ? 'You reached the runway at ' + Math.round(S.speedKts) + ' kt - far too fast to stay on it.' : 'You came down at ' + Math.round(Math.abs(S.vsFpm)) + ' fpm. The gear did not survive it.');
       }
@@ -264,11 +322,11 @@ function step(dt) {
 
 // ---------- rendering ----------
 function cam() {
-  return { x: S.x, alt: S.camAlt, horizon: S.horizon, dist: S.dist, clouds: S.clouds };
+  return { x: S.x, alt: S.camAlt, horizon: S.horizon, dist: S.dist, clouds: S.clouds, windKt: S.windKt };
 }
 
 function chip(x, y, w, label, value, color) {
-  ctx.fillStyle = 'rgba(9,20,33,0.72)';
+  ctx.fillStyle = 'rgba(9,20,33,0.87)';
   FlightDraw.roundRect(ctx, x, y, w, 46, 8);
   ctx.fill();
   ctx.fillStyle = '#8fa5b8';
@@ -282,6 +340,11 @@ function chip(x, y, w, label, value, color) {
 
 function drawWorld() {
   const c = cam();
+  ctx.save();
+  if (S.shake > 0) { // buffet: stall shudder, a clipped ring, a gust, the touchdown thump
+    const m = S.shake * 13;
+    ctx.translate(Math.sin(S.t * 91) * m, Math.cos(S.t * 113) * m * 0.7);
+  }
   FlightDraw.drawSky(ctx, c, S.t);
   FlightDraw.drawGround(ctx, c, S.dist);
   FlightDraw.drawRunway(ctx, c, COURSE.runwayZ);
@@ -295,6 +358,7 @@ function drawWorld() {
   if (S.rings[S.nextRing]) FlightDraw.drawRing(ctx, c, S.rings[S.nextRing], true, S.t);
   FlightDraw.drawShadow(ctx, c, S.altM);
   FlightDraw.drawPlane(ctx, { x: DW / 2 - S.bank * 26, y: 318, bank: S.bank, pitchPx: -S.pitchDeg * 0.7 }, S.t);
+  ctx.restore();
 }
 
 function drawHud() {
@@ -303,6 +367,7 @@ function drawHud() {
   chip(18, 70, 148, 'VERT SPEED', (S.vsFpm >= 0 ? '+' : '') + Math.round(S.vsFpm) + ' fpm', S.vsFpm < -500 ? '#ff8d84' : '#eaf3fa');
   chip(794, 16, 148, 'SPEED', Math.round(S.speedKts) + ' kt');
   chip(794, 70, 148, 'HEADING', String(Math.round((S.headingDeg % 360 + 360) % 360)).padStart(3, '0') + '°');
+  chip(794, 124, 148, 'WIND', windText(), Math.abs(S.windKt) >= 11 ? '#ff8d84' : '#eaf3fa');
   chip(372, 16, 216, 'SCORE', String(S.score), '#ffd977');
   chip(372, 70, 216, 'RINGS', S.hit + ' clean · ' + S.clipped + ' clip · ' + S.missed + ' miss', '#cfe0ee');
   if (S.fuel < 0.25 && S.mode === 'flying') {
@@ -369,13 +434,16 @@ function drawTitle() {
   const lines = [
     'Thread all 10 rings down the valley, then land on the runway at its end.',
     'A clean ring scores 150 and builds your streak; a clip scores 50.',
-    'Landing counts only low (under 90 ft), slow (under 78 kt) and centred.',
+    'Dead-centre flying pays a precision bonus; every 3rd streak ring pays +100.',
+    'The rings shrink as you go, and a veering crosswind works the whole valley.',
+    'Landing counts only low (under 90 ft), slow (under 80 kt) and centred —',
+    'and the touchdown is graded. Ride the red-and-white PAPI lights down.',
     '',
     '← → bank · ↑ ↓ pitch · SHIFT / CTRL throttle (or R / F)',
     'or hold the mouse and steer with it · M mutes',
     '',
   ];
-  lines.forEach((l, i) => ctx.fillText(l, DW / 2, 204 + i * 25));
+  lines.forEach((l, i) => ctx.fillText(l, DW / 2, 196 + i * 23));
   ctx.fillStyle = '#ffb52e';
   ctx.font = 'bold 21px Georgia, serif';
   ctx.fillText('Click or press SPACE to fly', DW / 2, 416);
@@ -388,7 +456,7 @@ function drawOver() {
   ctx.fillRect(0, 0, DW, DH - 108);
   const good = S.endKind === 'landed';
   ctx.fillStyle = 'rgba(10,22,36,0.88)';
-  FlightDraw.roundRect(ctx, DW / 2 - 268, 84, 536, 268, 14);
+  FlightDraw.roundRect(ctx, DW / 2 - 268, 64, 536, 308, 14);
   ctx.fill();
   ctx.strokeStyle = good ? '#7be382' : '#ff8d84';
   ctx.lineWidth = 2;
@@ -396,23 +464,25 @@ function drawOver() {
   ctx.textAlign = 'center';
   ctx.fillStyle = good ? '#7be382' : '#ff8d84';
   ctx.font = 'bold 42px Georgia, serif';
-  ctx.fillText(S.endTitle, DW / 2, 140);
+  ctx.fillText(S.endTitle, DW / 2, 120);
   ctx.fillStyle = '#d7e5f0';
   ctx.font = '16px Georgia, serif';
-  wrapText(S.endDetail, DW / 2, 172, 470, 21);
+  wrapText(S.endDetail, DW / 2, 152, 470, 21);
   ctx.fillStyle = '#eaf3fa';
   ctx.font = '18px Georgia, serif';
-  const stats = [
-    'Rings: ' + S.hit + ' clean · ' + S.clipped + ' clipped · ' + S.missed + ' missed',
-    'Best streak ×' + S.bestStreak + ' · Flight time ' + Math.round(S.time) + ' s · Fuel left ' + Math.round(S.fuel * 100) + '%',
-  ];
-  stats.forEach((l, i) => ctx.fillText(l, DW / 2, 238 + i * 26));
+  const stats = [];
+  if (S.endKind === 'landed') {
+    stats.push('Landing: ' + S.landGrade + ' · touchdown +' + S.landBonus + ' · fuel +' + S.fuelBonus);
+  }
+  stats.push('Rings: ' + S.hit + ' clean · ' + S.clipped + ' clipped · ' + S.missed + ' missed — ' + S.ringScore + ' ring points');
+  stats.push('Best streak ×' + S.bestStreak + ' · Flight time ' + Math.round(S.time) + ' s · Fuel left ' + Math.round(S.fuel * 100) + '%');
+  stats.forEach((l, i) => ctx.fillText(l, DW / 2, 226 + i * 26));
   ctx.fillStyle = '#ffd977';
   ctx.font = 'bold 30px Georgia, serif';
-  ctx.fillText('SCORE ' + S.score, DW / 2, 306);
+  ctx.fillText('SCORE ' + S.score, DW / 2, 322);
   ctx.fillStyle = '#9fb4c6';
   ctx.font = '15px Georgia, serif';
-  ctx.fillText('Click or press R to fly the valley again', DW / 2, 336);
+  ctx.fillText('Click or press R to fly the valley again', DW / 2, 352);
 }
 
 function wrapText(text, x, y, maxW, lh) {
@@ -511,6 +581,8 @@ function setupShot(name) {
     S.hit = 2;
     S.streak = 2;
     S.score = 325;
+    S.ringScore = 325;
+    S.windKt = 7;
     S.fuel = 0.82;
     S.time = 14;
   } else if (name === 'final') {
@@ -527,9 +599,11 @@ function setupShot(name) {
     S.clipped = 1;
     S.missed = 1;
     S.score = 1490;
+    S.ringScore = 1490;
+    S.windKt = 9;
     S.fuel = 0.31;
     S.finalCalled = true;
-    S.banner = 'FINAL — runway ahead: be under 90 ft, under 78 kt, on the centreline';
+    S.banner = 'FINAL — runway ahead · wind → 9 kt · under 90 ft, under 80 kt, on the centreline';
     S.bannerT = 99;
   } else if (name === 'end') {
     S.mode = 'flying';
@@ -538,6 +612,10 @@ function setupShot(name) {
     S.hit = 8;
     S.clipped = 1;
     S.missed = 1;
+    S.ringScore = 1490;
+    S.landGrade = 'SMOOTH';
+    S.landBonus = 350;
+    S.fuelBonus = 120;
     S.score = 1960;
     S.fuel = 0.27;
     S.time = 96;
@@ -560,7 +638,7 @@ if (SHOT) {
 // Test and screenshot hooks.
 window.__flight = {
   start: startFlight,
-  state: () => ({ mode: S.mode, score: S.score, hit: S.hit, nextRing: S.nextRing, altM: Math.round(S.altM), speedKts: Math.round(S.speedKts), dist: Math.round(S.dist), endKind: S.endKind }),
+  state: () => ({ mode: S.mode, score: S.score, ringScore: S.ringScore, landBonus: S.landBonus, fuelBonus: S.fuelBonus, hit: S.hit, clipped: S.clipped, missed: S.missed, nextRing: S.nextRing, x: Math.round(S.x), altM: Math.round(S.altM), speedKts: Math.round(S.speedKts), vsFpm: Math.round(S.vsFpm), dist: Math.round(S.dist), endKind: S.endKind, windKt: Math.round(S.windKt), landGrade: S.landGrade }),
   setDist: (d) => { S.dist = d; },
   forceEnd: (kind) => {
     if (kind === 'landed') { S.score += 400; endFlight('landed', 'TOUCHDOWN!', 'On the runway, gentle and centred.'); }

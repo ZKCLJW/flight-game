@@ -8,9 +8,18 @@ An entry for the make.fun bounty [Make the best flight game](https://make.fun/bo
 
 A chase-view flight game in plain static files — no library, no build step, no network. You fly a
 little red prop plane down a patchwork valley, threading ten glowing target rings strung between
-the fields, then land on the runway at the end of the valley: under 90 feet, under 78 knots, on
+the fields, then land on the runway at the end of the valley: under 90 feet, under 80 knots, on
 the centreline, or the arrival is a crash or a go-around. Fuel burns faster at full throttle, a
 slow wing stalls and drops, and every ring flown clean builds a scoring streak.
+
+The valley fights back a little more than it first appears to. The rings shrink and wander
+further off the centreline as the course goes on, dead-centre flying pays a precision bonus, and
+every third clean ring in a row pays a streak bonus. A seeded crosswind veers and gusts the whole
+way down the valley — it shoves the aircraft sideways, steals ground speed, and shows on the HUD
+wind readout and the windsock by the runway threshold. On final, four PAPI lights beside the
+threshold grade your glide path live (two white, two red is a perfect 3-degree slope), and the
+touchdown itself is graded — GREASED IT, SMOOTH, FIRM, or HARD — with the score broken down into
+ring points, touchdown bonus and fuel kept.
 
 ## How to fly
 
